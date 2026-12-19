@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_desc">截图识别游戏画面并自动点按，完成异环日常任务。</string>
+</resources>
