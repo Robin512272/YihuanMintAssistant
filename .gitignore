@@ -1,0 +1,11 @@
+signing.properties
+standard-release-keystore.jks
+*.jks
+*.keystore
+local.properties
+.gradle/
+.kotlin/
+build/
+app/build/
+*.apk
+*.bak
