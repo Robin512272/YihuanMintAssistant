@@ -100,16 +100,82 @@ val DAILY_TASKS = listOf(
     )
 )
 
+/** 周常任务组（识别词未用真实画面校准，找不到会跳过并记日志）。 */
+val WEEKLY_TASKS = listOf(
+    GameTask(
+        "weekly_reward", "周常奖励领取", "领取本周周常/活跃度周奖励（识别词未校准）",
+        listOf(
+            Step.TapText("周常"), Step.Wait(1200),
+            Step.TapText("一键领取"), Step.TapText("领取"),
+            Step.Wait(800), Step.Back()
+        )
+    ),
+    GameTask(
+        "weekly_active", "活跃度周奖励", "任务面板领取周活跃奖励（识别词未校准）",
+        listOf(
+            Step.TapText("任务"), Step.Wait(1200),
+            Step.TapText("周活跃"), Step.TapText("活跃度"),
+            Step.TapText("一键领取"), Step.TapText("领取"),
+            Step.Wait(800), Step.Back()
+        )
+    ),
+    GameTask(
+        "weekly_shop", "周常商店兑换", "周常商店/兑换页领取或兑换（识别词未校准）",
+        listOf(
+            Step.TapText("商店"), Step.Wait(1200),
+            Step.TapText("周常"), Step.TapText("兑换"),
+            Step.Wait(800), Step.Back()
+        )
+    ),
+    GameTask(
+        "weekly_event", "周常活动奖励", "活动页领取本周活动奖励（识别词未校准）",
+        listOf(
+            Step.TapText("活动"), Step.Wait(1200),
+            Step.TapText("周常"), Step.TapText("一键领取"),
+            Step.TapText("领取"), Step.Wait(800), Step.Back()
+        )
+    )
+)
+
+val ALL_TASKS = DAILY_TASKS + WEEKLY_TASKS
+
 object EngineState {
     val serviceReady = MutableStateFlow(false)
     val running = MutableStateFlow(false)
     val currentTask = MutableStateFlow<String?>(null)
     val log = MutableStateFlow<List<String>>(emptyList())
 
+    /** 日志按账号档案隔离，切换档案显示各自日志。 */
+    @Volatile var profileId: String = Profiles.DEFAULT_ID
+    private val logsByProfile = mutableMapOf<String, List<String>>()
+
+    fun switchProfile(id: String) {
+        synchronized(logsByProfile) {
+            logsByProfile[profileId] = log.value
+            profileId = id
+            log.value = logsByProfile[id] ?: emptyList()
+        }
+    }
+
+    fun clearLog() {
+        synchronized(logsByProfile) {
+            log.value = emptyList()
+            logsByProfile[profileId] = emptyList()
+        }
+    }
+
+    // 本次运行统计，供完成通知摘要
+    @Volatile var statTasksDone = 0
+    @Volatile var statTaps = 0
+    @Volatile var statMisses = 0
+
     fun addLog(line: String) {
         val time = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA)
             .format(java.util.Date())
-        log.value = (log.value + "[$time] $line").takeLast(200)
+        synchronized(logsByProfile) {
+            log.value = (log.value + "[$time] $line").takeLast(300)
+            logsByProfile[profileId] = log.value
+        }
     }
 }
 
@@ -214,14 +280,20 @@ suspend fun ocrScreen(service: AutoService?): List<Pair<String, Rect>> {
 /** Run selected tasks in order. Stops when EngineState.running flips off. */
 @Volatile var useVirtual: Boolean = false
 
-suspend fun runTasks(tasks: List<GameTask>, humanDelay: Boolean) {
+/** 返回 null 表示正常跑完；返回字符串为失败原因。 */
+suspend fun runTasks(tasks: List<GameTask>, humanDelay: Boolean): String? {
+    EngineState.statTasksDone = 0
+    EngineState.statTaps = 0
+    EngineState.statMisses = 0
     val service = AutoService.instance
     if (useVirtual) {
-        if (!VirtualScreen.launchGame()) return
+        if (!VirtualScreen.launchGame()) {
+            return "虚拟屏启动游戏失败，详见日志"
+        }
         delay(15_000)
     } else if (service == null) {
         EngineState.addLog("自动化服务没开，先去系统设置里开启无障碍")
-        return
+        return "自动化服务没开，先去系统设置里开启无障碍"
     }
     val w = if (useVirtual) VirtualScreen.WIDTH.toFloat()
             else service!!.resources.displayMetrics.widthPixels.toFloat()
@@ -238,6 +310,7 @@ suspend fun runTasks(tasks: List<GameTask>, humanDelay: Boolean) {
                 executeStep(service, step, w, h)
                 if (humanDelay) delay(Random.nextLong(300, 900))
             }
+            EngineState.statTasksDone++
             EngineState.addLog("完成：${task.name}")
         }
         EngineState.addLog("全部任务结束")
@@ -245,6 +318,7 @@ suspend fun runTasks(tasks: List<GameTask>, humanDelay: Boolean) {
         EngineState.running.value = false
         EngineState.currentTask.value = null
     }
+    return null
 }
 
 private suspend fun executeStep(
@@ -302,13 +376,17 @@ private suspend fun executeStep(
                             r.centerX().toFloat(), r.centerY().toFloat()
                         )
                     }
+                    EngineState.statTaps++
                     EngineState.addLog("点按「${hit.first}」")
                     found = true
                     break
                 }
                 delay(700)
             }
-            if (!found) EngineState.addLog("没找到「${step.keyword}」，跳过")
+            if (!found) {
+                EngineState.statMisses++
+                EngineState.addLog("没找到「${step.keyword}」，跳过")
+            }
         }
     }
 }

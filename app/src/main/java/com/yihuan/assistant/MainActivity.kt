@@ -8,6 +8,9 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.mutableStateListOf
 import androidx.activity.compose.setContent
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
@@ -64,7 +67,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.CardGiftcard
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
@@ -241,7 +250,21 @@ private fun themeScheme(seed: Color, dark: Boolean) = if (dark) {
 }
 
 class MainActivity : ComponentActivity() {
+    private val autoStartRequest =
+        androidx.compose.runtime.mutableStateOf(false)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("auto_start", false)) {
+            autoStartRequest.value = true
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        if (intent?.getBooleanExtra("auto_start", false) == true) {
+            autoStartRequest.value = true
+        }
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.auto(
@@ -286,7 +309,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = scheme) {
                 App(
                     prefs, monet, { monet = it },
-                    themeColor
+                    themeColor, autoStartRequest
                 ) { color ->
                     themeColor = color
                     prefs.edit().putInt("theme_color", color.toArgb())
@@ -858,6 +881,8 @@ private fun FloatingNav(
 
 private const val PRO_URL = "https://yihuan-mint-relay.3625489414.workers.dev/pro"
 private const val OFFICIAL_SITE_URL = "https://is.gd/dnCh2Y"
+private const val GITHUB_URL =
+    "https://github.com/Robin512272/YihuanMintAssistant"
 
 @Composable
 private fun ProPromoCard(onClose: () -> Unit, onOpen: () -> Unit) {
@@ -1082,6 +1107,7 @@ private fun App(
     monet: Boolean,
     onMonetChange: (Boolean) -> Unit,
     themeColor: Color,
+    autoStartRequest: androidx.compose.runtime.MutableState<Boolean>,
     onThemeColorChange: (Color) -> Unit
 ) {
     val context = LocalContext.current
@@ -1090,9 +1116,30 @@ private fun App(
     val running by EngineState.running.collectAsState()
     val currentTask by EngineState.currentTask.collectAsState()
     val log by EngineState.log.collectAsState()
+    val profiles = remember {
+        mutableStateListOf<Profile>().apply { addAll(Profiles.load(prefs)) }
+    }
+    var currentProfileId by remember {
+        mutableStateOf(
+            Profiles.currentId(prefs).takeIf { id ->
+                profiles.any { it.id == id }
+            } ?: profiles.first().id
+        )
+    }
+    val currentProfile: Profile =
+        profiles.firstOrNull { it.id == currentProfileId }
+            ?: profiles.first()
     val enabled = remember {
         mutableStateMapOf<String, Boolean>().apply {
-            DAILY_TASKS.forEach { put(it.id, prefs.getBoolean(it.id, true)) }
+            ALL_TASKS.forEach {
+                put(
+                    it.id,
+                    prefs.getBoolean(
+                        Profiles.key(currentProfileId, it.id),
+                        !it.id.startsWith("weekly")
+                    )
+                )
+            }
         }
     }
     var humanDelay by remember {
@@ -1104,7 +1151,35 @@ private fun App(
     val virtualStatus by VirtualScreen.status.collectAsState()
     var shizukuStatus by remember { mutableStateOf(ShizukuShell.status()) }
     var codes by remember {
-        mutableStateOf(prefs.getString("redeem_codes", "") ?: "")
+        mutableStateOf(
+            prefs.getString(
+                Profiles.key(currentProfileId, "redeem_codes"), ""
+            ) ?: ""
+        )
+    }
+    var showAddProfile by remember { mutableStateOf(false) }
+    var showStartConfirm by remember { mutableStateOf(false) }
+    var scheduleEnabled by remember {
+        mutableStateOf(prefs.getBoolean("schedule_enabled", false))
+    }
+    var scheduleHour by remember {
+        mutableStateOf(prefs.getInt("schedule_hour", 8))
+    }
+    var scheduleMinute by remember {
+        mutableStateOf(prefs.getInt("schedule_minute", 0))
+    }
+    var notifyEnabled by remember {
+        mutableStateOf(prefs.getBoolean("notify_enabled", true))
+    }
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+    fun ensureNotifPermission() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            notifPermLauncher.launch(
+                android.Manifest.permission.POST_NOTIFICATIONS
+            )
+        }
     }
     var adAppId by remember {
         mutableStateOf(prefs.getString("ad_app_id", "") ?: "")
@@ -1118,10 +1193,37 @@ private fun App(
     LaunchedEffect(adAppId) {
         if (adAppId.isNotBlank()) Ads.init(context, adAppId)
     }
-    var server by remember {
-        mutableStateOf(prefs.getString("server", "官服") ?: "官服")
-    }
+    var server by remember { mutableStateOf(currentProfile.server) }
     VirtualScreen.selectedServer = server
+    LaunchedEffect(Unit) {
+        EngineState.switchProfile(currentProfileId)
+        if (scheduleEnabled) Schedule.arm(context)
+    }
+    fun reloadProfileConfig(id: String) {
+        ALL_TASKS.forEach {
+            enabled[it.id] = prefs.getBoolean(
+                Profiles.key(id, it.id), !it.id.startsWith("weekly")
+            )
+        }
+        codes = prefs.getString(
+            Profiles.key(id, "redeem_codes"), ""
+        ) ?: ""
+    }
+    fun switchProfile(profile: Profile) {
+        if (running) {
+            EngineState.addLog("运行中不能切换档案，先停止")
+            return
+        }
+        currentProfileId = profile.id
+        Profiles.setCurrent(prefs, profile.id)
+        server = profile.server
+        VirtualScreen.selectedServer = profile.server
+        reloadProfileConfig(profile.id)
+        EngineState.switchProfile(profile.id)
+        EngineState.addLog(
+            "已切换到档案「${profile.name}」（${profile.server}）"
+        )
+    }
     var promoHiddenUntil by remember {
         mutableStateOf(prefs.getLong("pro_promo_hidden_until", 0L))
     }
@@ -1226,6 +1328,15 @@ private fun App(
             EngineState.addLog("打不开浏览器，官网：$OFFICIAL_SITE_URL")
         }
     }
+    fun openGithub() {
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB_URL))
+            )
+        }.onFailure {
+            EngineState.addLog("打不开浏览器，GitHub：$GITHUB_URL")
+        }
+    }
     val pagerState = rememberPagerState(pageCount = { TABS.size })
     var showSplash by remember { mutableStateOf(true) }
     LaunchedEffect(Unit) { delay(1800); showSplash = false }
@@ -1241,30 +1352,77 @@ private fun App(
         }
     }
 
+    fun doStart() {
+        val profile = currentProfile
+        val selected = ALL_TASKS.filter {
+            enabled[it.id] ?: !it.id.startsWith("weekly")
+        } + listOfNotNull(
+            codes.lines().map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .takeIf { it.isNotEmpty() }
+                ?.let { redeemTask(it) }
+        )
+        if (selected.isEmpty()) {
+            EngineState.addLog("没有勾选任何任务，先去任务页勾选")
+            return
+        }
+        useVirtual = virtual
+        EngineState.addLog(
+            "档案「${profile.name}」（${profile.server}）开始，" +
+                "共 ${selected.size} 项任务"
+        )
+        fun launch() {
+            scope.launch {
+                val failure = runTasks(selected, humanDelay)
+                if (notifyEnabled) {
+                    if (failure != null) {
+                        Notify.post(
+                            context, 7103, "日常运行失败",
+                            "档案「${profile.name}」：$failure"
+                        )
+                    } else {
+                        Notify.post(
+                            context, 7103, "日常已完成",
+                            "档案「${profile.name}」完成 " +
+                                "${EngineState.statTasksDone}/" +
+                                "${selected.size} 项，点按 " +
+                                "${EngineState.statTaps} 次，未找到 " +
+                                "${EngineState.statMisses} 处" +
+                                if (EngineState.statMisses > 0) {
+                                    "（识别词未校准，可看日志）"
+                                } else ""
+                        )
+                    }
+                }
+            }
+        }
+        val activity = context as? Activity
+        if (adEnabled && adAppId.isNotBlank() &&
+            adCodeId.isNotBlank() && activity != null
+        ) {
+            Ads.showReward(activity, adCodeId) { launch() }
+        } else {
+            launch()
+        }
+    }
+
     fun startOrStop() {
         if (running) {
             EngineState.running.value = false
             EngineState.addLog("已手动停止")
         } else {
-            val selected = DAILY_TASKS.filter {
-                enabled[it.id] ?: true
-            } + listOfNotNull(
-                codes.lines().map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .takeIf { it.isNotEmpty() }
-                    ?.let { redeemTask(it) }
-            )
-            useVirtual = virtual
-            val activity = context as? Activity
-            if (adEnabled && adAppId.isNotBlank() &&
-                adCodeId.isNotBlank() && activity != null
-            ) {
-                Ads.showReward(activity, adCodeId) {
-                    scope.launch { runTasks(selected, humanDelay) }
-                }
-            } else {
-                scope.launch { runTasks(selected, humanDelay) }
-            }
+            showStartConfirm = true
+        }
+    }
+
+    // 定时通知点开后，同意免责声明即自动开始
+    LaunchedEffect(autoStartRequest.value, showDisclaimer, showSplash) {
+        if (autoStartRequest.value && !showDisclaimer && !showSplash &&
+            !running
+        ) {
+            autoStartRequest.value = false
+            EngineState.addLog("定时自动启动")
+            doStart()
         }
     }
 
@@ -1418,6 +1576,109 @@ private fun App(
                                 )
                             }
                         }
+                        item { SectionTitle("账号档案") }
+                        item {
+                            GroupCard {
+                                SettingRow(
+                                    Icons.Default.Person,
+                                    "当前档案：${currentProfile.name}",
+                                    "${currentProfile.server} · " +
+                                        "任务配置与日志按档案隔离"
+                                ) {
+                                    TextButton(
+                                        onClick = { showAddProfile = true }
+                                    ) {
+                                        Icon(Icons.Default.Add, null)
+                                        Text("添加")
+                                    }
+                                }
+                                FlowRow(
+                                    Modifier.padding(
+                                        start = 16.dp, end = 16.dp,
+                                        bottom = 8.dp
+                                    ),
+                                    horizontalArrangement =
+                                        Arrangement.spacedBy(8.dp),
+                                    verticalArrangement =
+                                        Arrangement.spacedBy(8.dp)
+                                ) {
+                                    profiles.forEach { profile ->
+                                        val selected =
+                                            profile.id == currentProfileId
+                                        Box(
+                                            Modifier
+                                                .clip(
+                                                    RoundedCornerShape(999.dp)
+                                                )
+                                                .background(
+                                                    if (selected) {
+                                                        MaterialTheme
+                                                            .colorScheme
+                                                            .primary
+                                                    } else {
+                                                        MaterialTheme
+                                                            .colorScheme
+                                                            .surfaceVariant
+                                                    }
+                                                )
+                                                .clickable {
+                                                    switchProfile(profile)
+                                                }
+                                                .padding(
+                                                    horizontal = 16.dp,
+                                                    vertical = 9.dp
+                                                )
+                                        ) {
+                                            Text(
+                                                "${profile.name} · " +
+                                                    profile.server,
+                                                fontSize = 14.sp,
+                                                fontWeight =
+                                                    FontWeight.SemiBold,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme
+                                                        .onPrimary
+                                                } else {
+                                                    MaterialTheme.colorScheme
+                                                        .onSurface
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                                if (profiles.size > 1) {
+                                    Box(
+                                        Modifier.clickable {
+                                            if (running) {
+                                                EngineState.addLog(
+                                                    "运行中不能删除档案"
+                                                )
+                                            } else {
+                                                val removed = currentProfile
+                                                profiles.remove(removed)
+                                                Profiles.save(
+                                                    prefs, profiles.toList()
+                                                )
+                                                switchProfile(
+                                                    profiles.first()
+                                                )
+                                                EngineState.addLog(
+                                                    "已删除档案「" +
+                                                        "${removed.name}」"
+                                                )
+                                            }
+                                        }
+                                    ) {
+                                        SettingRow(
+                                            Icons.Default.Delete,
+                                            "删除当前档案",
+                                            "只删档案与它的任务配置，" +
+                                                "不影响游戏账号"
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         item { SectionTitle("游戏") }
                         item {
                             GroupCard {
@@ -1452,6 +1713,23 @@ private fun App(
                                                     server = name
                                                     VirtualScreen
                                                         .selectedServer = name
+                                                    val idx = profiles
+                                                        .indexOfFirst {
+                                                            it.id ==
+                                                                currentProfileId
+                                                        }
+                                                    if (idx >= 0) {
+                                                        profiles[idx] =
+                                                            profiles[idx]
+                                                                .copy(
+                                                                    server =
+                                                                        name
+                                                                )
+                                                        Profiles.save(
+                                                            prefs,
+                                                            profiles.toList()
+                                                        )
+                                                    }
                                                     prefs.edit()
                                                         .putString("server", name)
                                                         .apply()
@@ -1526,7 +1804,9 @@ private fun App(
                                 Text(
                                     if (running) {
                                         "停止（正在：${currentTask ?: "…"}）"
-                                    } else "开始做日常",
+                                    } else {
+                                        "开始做日常（${currentProfile.name}）"
+                                    },
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
@@ -1545,7 +1825,11 @@ private fun App(
                                 fontSize = 13.sp
                             )
                         }
-                        item { SectionTitle("要执行的任务") }
+                        item {
+                            SectionTitle(
+                                "日常任务（档案：${currentProfile.name}）"
+                            )
+                        }
                         items(DAILY_TASKS) { task ->
                             GroupCard {
                                 SettingRow(
@@ -1555,8 +1839,32 @@ private fun App(
                                         checked = enabled[task.id] ?: true,
                                         onCheckedChange = {
                                             enabled[task.id] = it
-                                            prefs.edit()
-                                                .putBoolean(task.id, it).apply()
+                                            prefs.edit().putBoolean(
+                                                Profiles.key(
+                                                    currentProfileId, task.id
+                                                ), it
+                                            ).apply()
+                                        }
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                        }
+                        item { SectionTitle("周常任务（识别词未校准）") }
+                        items(WEEKLY_TASKS) { task ->
+                            GroupCard {
+                                SettingRow(
+                                    taskIcon(task.id), task.name, task.desc
+                                ) {
+                                    Switch(
+                                        checked = enabled[task.id] ?: false,
+                                        onCheckedChange = {
+                                            enabled[task.id] = it
+                                            prefs.edit().putBoolean(
+                                                Profiles.key(
+                                                    currentProfileId, task.id
+                                                ), it
+                                            ).apply()
                                         }
                                     )
                                 }
@@ -1571,9 +1879,12 @@ private fun App(
                                         value = codes,
                                         onValueChange = {
                                             codes = it
-                                            prefs.edit()
-                                                .putString("redeem_codes", it)
-                                                .apply()
+                                            prefs.edit().putString(
+                                                Profiles.key(
+                                                    currentProfileId,
+                                                    "redeem_codes"
+                                                ), it
+                                            ).apply()
                                         },
                                         label = { Text("前瞻兑换码（一行一个）") },
                                         modifier = Modifier.fillMaxWidth(),
@@ -1599,14 +1910,23 @@ private fun App(
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
-                                        "运行记录都在这里",
+                                        "档案「${currentProfile.name}」的" +
+                                            "运行记录",
                                         color = MaterialTheme.colorScheme
                                             .onSurfaceVariant,
                                         fontSize = 13.sp
                                     )
                                 }
                                 TextButton(onClick = {
-                                    EngineState.log.value = emptyList()
+                                    exportReport(
+                                        context, currentProfile, log
+                                    )
+                                }) {
+                                    Icon(Icons.Default.Share, null)
+                                    Text("导出报告")
+                                }
+                                TextButton(onClick = {
+                                    EngineState.clearLog()
                                 }) { Text("清空") }
                             }
                             Spacer(Modifier.height(12.dp))
@@ -1652,6 +1972,107 @@ private fun App(
                                             prefs.edit()
                                                 .putBoolean("human_delay", it)
                                                 .apply()
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        item { SectionTitle("定时与通知") }
+                        item {
+                            GroupCard {
+                                SettingRow(
+                                    Icons.Default.Schedule, "定时自动启动",
+                                    if (scheduleEnabled) {
+                                        "每天 %02d:%02d 提醒并自动开始"
+                                            .format(
+                                                scheduleHour, scheduleMinute
+                                            ) +
+                                            "（非精确闹钟，可能推迟" +
+                                            "几分钟；需点通知打开、" +
+                                            "同意免责声明后开始）"
+                                    } else {
+                                        "到点发通知，打开应用后" +
+                                            "自动开始日常"
+                                    }
+                                ) {
+                                    Switch(
+                                        checked = scheduleEnabled,
+                                        onCheckedChange = {
+                                            scheduleEnabled = it
+                                            prefs.edit().putBoolean(
+                                                "schedule_enabled", it
+                                            ).apply()
+                                            if (it) {
+                                                ensureNotifPermission()
+                                                Schedule.arm(context)
+                                                EngineState.addLog(
+                                                    "定时已开启：每天 " +
+                                                        "%02d:%02d".format(
+                                                            scheduleHour,
+                                                            scheduleMinute
+                                                        )
+                                                )
+                                            } else {
+                                                Schedule.cancel(context)
+                                            }
+                                        }
+                                    )
+                                }
+                                Box(
+                                    Modifier.clickable {
+                                        android.app.TimePickerDialog(
+                                            context,
+                                            { _, h, m ->
+                                                scheduleHour = h
+                                                scheduleMinute = m
+                                                prefs.edit()
+                                                    .putInt(
+                                                        "schedule_hour", h
+                                                    )
+                                                    .putInt(
+                                                        "schedule_minute", m
+                                                    )
+                                                    .apply()
+                                                if (scheduleEnabled) {
+                                                    Schedule.arm(context)
+                                                }
+                                            },
+                                            scheduleHour, scheduleMinute,
+                                            true
+                                        ).show()
+                                    }
+                                ) {
+                                    SettingRow(
+                                        Icons.Default.Schedule,
+                                        "定时时间",
+                                        "%02d:%02d".format(
+                                            scheduleHour, scheduleMinute
+                                        )
+                                    ) {
+                                        Text(
+                                            "修改",
+                                            color = MaterialTheme
+                                                .colorScheme.primary,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                                SettingRow(
+                                    Icons.Default.Notifications,
+                                    "完成/失败通知",
+                                    "任务结束发本地通知，含完成摘要"
+                                ) {
+                                    Switch(
+                                        checked = notifyEnabled,
+                                        onCheckedChange = {
+                                            notifyEnabled = it
+                                            prefs.edit().putBoolean(
+                                                "notify_enabled", it
+                                            ).apply()
+                                            if (it) {
+                                                ensureNotifPermission()
+                                            }
                                         }
                                     )
                                 }
@@ -1757,6 +2178,25 @@ private fun App(
                                         Icons.Default.Description,
                                         OFFICIAL_SITE_URL,
                                         "异环薄荷助手官网"
+                                    ) {
+                                        Text(
+                                            "打开",
+                                            color = MaterialTheme.colorScheme
+                                                .primary,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                                Box(
+                                    Modifier.clickable {
+                                        openGithub()
+                                    }
+                                ) {
+                                    SettingRow(
+                                        Icons.Default.Description,
+                                        "GitHub 开源仓库",
+                                        "源码与版本发布"
                                     ) {
                                         Text(
                                             "打开",
@@ -1928,6 +2368,139 @@ private fun App(
             )
         }
 
+        if (showStartConfirm) {
+            val count = ALL_TASKS.count {
+                enabled[it.id] ?: !it.id.startsWith("weekly")
+            }
+            AlertDialog(
+                onDismissRequest = { showStartConfirm = false },
+                title = {
+                    Text("开始做日常", fontWeight = FontWeight.Bold)
+                },
+                text = {
+                    Text(
+                        "当前档案「${currentProfile.name}」" +
+                            "（${currentProfile.server}），" +
+                            "将执行 $count 项任务" +
+                            if (codes.isNotBlank()) {
+                                "，含兑换码兑换"
+                            } else "" +
+                            "。请确认游戏已登录这个账号。",
+                        fontSize = 15.sp, lineHeight = 22.sp
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showStartConfirm = false
+                            ensureNotifPermission()
+                            doStart()
+                        },
+                        shape = RoundedCornerShape(999.dp)
+                    ) { Text("开始") }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { showStartConfirm = false }
+                    ) { Text("取消") }
+                },
+                shape = RoundedCornerShape(28.dp)
+            )
+        }
+        if (showAddProfile) {
+            var newName by remember { mutableStateOf("") }
+            var newServer by remember { mutableStateOf("官服") }
+            AlertDialog(
+                onDismissRequest = { showAddProfile = false },
+                title = {
+                    Text("添加账号档案", fontWeight = FontWeight.Bold)
+                },
+                text = {
+                    Column {
+                        OutlinedTextField(
+                            value = newName,
+                            onValueChange = { newName = it },
+                            label = { Text("档案名称，如：小号") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp)
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        FlowRow(
+                            horizontalArrangement =
+                                Arrangement.spacedBy(8.dp),
+                            verticalArrangement =
+                                Arrangement.spacedBy(8.dp)
+                        ) {
+                            VirtualScreen.SERVERS.forEach { (name, _) ->
+                                val selected = newServer == name
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(
+                                            if (selected) {
+                                                MaterialTheme.colorScheme
+                                                    .primary
+                                            } else {
+                                                MaterialTheme.colorScheme
+                                                    .surfaceVariant
+                                            }
+                                        )
+                                        .clickable { newServer = name }
+                                        .padding(
+                                            horizontal = 16.dp,
+                                            vertical = 9.dp
+                                        )
+                                ) {
+                                    Text(
+                                        name, fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme
+                                                .onPrimary
+                                        } else {
+                                            MaterialTheme.colorScheme
+                                                .onSurface
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            "档案只保存任务勾选、兑换码与日志，" +
+                                "不保存游戏账号密码；切换档案后" +
+                                "需自己在游戏里换号登录。",
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 10.dp)
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            val name = newName.trim()
+                                .ifBlank { "档案${profiles.size + 1}" }
+                            val profile = Profile(
+                                Profiles.newId(), name, newServer
+                            )
+                            profiles.add(profile)
+                            Profiles.save(prefs, profiles.toList())
+                            showAddProfile = false
+                            switchProfile(profile)
+                        },
+                        shape = RoundedCornerShape(999.dp)
+                    ) { Text("添加并切换") }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { showAddProfile = false }
+                    ) { Text("取消") }
+                },
+                shape = RoundedCornerShape(28.dp)
+            )
+        }
         if (showDisclaimer && !showSplash) {
             val statements = listOf(
                 "使用本工具将默认您已细读免责声明并同意",
@@ -2014,5 +2587,49 @@ private fun App(
             )
         }
         if (showSplash) SplashOverlay()
+    }
+}
+
+/** 把当前档案最近运行日志导出为文本文件并分享。 */
+private fun exportReport(
+    context: Context,
+    profile: Profile,
+    log: List<String>
+) {
+    runCatching {
+        val dir = java.io.File(context.cacheDir, "reports")
+            .apply { mkdirs() }
+        val stamp = java.text.SimpleDateFormat(
+            "yyyyMMdd-HHmmss", java.util.Locale.CHINA
+        ).format(java.util.Date())
+        val file = java.io.File(
+            dir, "yihuan-report-${profile.name}-$stamp.txt"
+        )
+        val header = buildString {
+            appendLine("异环薄荷助手运行报告")
+            appendLine("档案：${profile.name}（${profile.server}）")
+            appendLine("导出时间：$stamp")
+            appendLine("识别词未经真实画面校准，日志中「没找到」为跳过项")
+            appendLine("----")
+        }
+        file.writeText(
+            header + if (log.isEmpty()) "（暂无日志）"
+            else log.joinToString("\n")
+        )
+        val uri = androidx.core.content.FileProvider.getUriForFile(
+            context, "${context.packageName}.fileprovider", file
+        )
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(
+                Intent.EXTRA_SUBJECT,
+                "异环薄荷助手运行报告（${profile.name}）"
+            )
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "导出运行报告"))
+    }.onFailure {
+        EngineState.addLog("导出报告失败：${it.message}")
     }
 }
